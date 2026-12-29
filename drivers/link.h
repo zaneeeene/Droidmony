@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/eventfd.h>
 #include <sys/un.h>
 #include <sched.h>
 #include <time.h>
@@ -34,7 +35,7 @@ struct BufferHandle { int fd,width,stride,height,size,format; u64 usage; void*vi
 struct SyncSource { u32 id,pad[3]; };
 struct SourceFence { u32 id; int fd; u32 pad[4]; };
 struct PendingFence { u64 seq; int fd; PendingFence*next; };
-struct Ctx { int s=-1,kgsl=-1; Kbase mali; u32 tl=0; bool use_source=false; u32 source_id=0; PendingFence*pending=nullptr; u64 submits=0,done=0; }; static Ctx X; static Lock Xl;
+struct Ctx { int s=-1,kgsl=-1; Kbase mali; u32 tl=0; bool use_source=false; u32 source_id=0; PendingFence*pending=nullptr; u64 submits=0,done=0; int swfd[128]; u64 swseq[128]; u32 swat=0; }; static Ctx X; static Lock Xl; // swseq/swfd: our own timeline fences (see fences())
 static u64 now(){ timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec*1000000000ull+t.tv_nsec; }
 static bool d_send(int s,const DMsg&m,size_t n,const int*fds,int nf){ iovec v={(void*)&m,n}; alignas(8) char c[CMSG_SPACE(4*(D_MAXL+1))]; msghdr h; memset(&h,0,sizeof h); h.msg_iov=&v; h.msg_iovlen=1; if(nf){ memset(c,0,sizeof c); h.msg_control=c; h.msg_controllen=CMSG_SPACE(4*nf); cmsghdr*q=CMSG_FIRSTHDR(&h); q->cmsg_level=SOL_SOCKET; q->cmsg_type=SCM_RIGHTS; q->cmsg_len=CMSG_LEN(4*nf); memcpy(CMSG_DATA(q),fds,4*nf); } ssize_t r; do r=sendmsg(s,&h,MSG_NOSIGNAL); while(r<0&&errno==EINTR); return r==(ssize_t)n; }
 static bool d_recv(int s,DMsg&m,int*fd){ iovec v={&m,sizeof m}; alignas(8) char c[CMSG_SPACE(16)]; msghdr h; memset(&h,0,sizeof h); h.msg_iov=&v; h.msg_iovlen=1; h.msg_control=c; h.msg_controllen=sizeof c; ssize_t r; do r=recvmsg(s,&h,MSG_CMSG_CLOEXEC); while(r<0&&errno==EINTR); if(fd)*fd=-1; if(r<(ssize_t)D_HEAD)return false; for(cmsghdr*q=CMSG_FIRSTHDR(&h);q;q=CMSG_NXTHDR(&h,q))if(q->cmsg_type==SCM_RIGHTS){ int f; memcpy(&f,CMSG_DATA(q),4); if(fd)*fd=f; else close(f); } return true; }
@@ -48,7 +49,12 @@ struct KtCreate { u64 seqno; u32 id,pad; }; struct KtVal { u64 seqno; u32 tl,pad
 static bool fences(){
   if(X.tl||X.use_source||X.mali.fd>=0)return true;
   if(X.kgsl<0)X.kgsl=open("/dev/kgsl-3d0",O_RDWR|O_CLOEXEC);
-  if(X.kgsl<0)return kb_start(X.mali);
+  if(X.kgsl<0){
+    if(kb_start(X.mali))return true;
+    // msh: job-manager Mali whose kernel refuses the JM handshake in kb_start (MT6833 r38, step>=2 = device opened): timeline fences become userspace eventfds, created in seq_fd and signalled in seq_done; PanVK's JM backend waits on foreign fences on the CPU.
+    if(X.mali.step>=2){ X.mali.fd=-2; X.tl=~0u; return true; }
+    return false;
+  }
   KtCreate timeline={};
   if(!ioctl(X.kgsl,_IOWR(9,0x58,KtCreate),&timeline)){
     X.tl=timeline.id;
@@ -87,6 +93,18 @@ static void source_done(){
 }
 static int seq_fd(u64 seq){
   if(__atomic_load_n(&X.done,__ATOMIC_ACQUIRE)>=seq)return -1;
+  if(X.mali.fd==-2){
+    Xl.lock();
+    int fd=-1;
+    if(seq>X.done){
+      int e=eventfd(0,EFD_CLOEXEC);
+      int o=e>=0?fcntl(e,F_DUPFD_CLOEXEC,0):-1;
+      if(o>=0){ u32 i=X.swat++&127; if(X.swseq[i])close(X.swfd[i]); X.swseq[i]=seq; X.swfd[i]=o; fd=e; }
+      else if(e>=0)close(e);
+    }
+    Xl.unlock();
+    return fd;
+  }
   if(X.mali.fd>=0||X.use_source){
     Xl.lock();
     int fd=-1;
@@ -101,6 +119,7 @@ static void seq_done(u64 seq){
   bool on=seq>X.done;
   if(on)__atomic_store_n(&X.done,seq,__ATOMIC_RELEASE);
   if(on&&X.mali.fd>=0)kb_done(X.mali,seq);
+  if(on&&X.mali.fd==-2)for(int i=0;i<128;i++)if(X.swseq[i]&&X.swseq[i]<=seq){ u64 v=1; ssize_t r=write(X.swfd[i],&v,sizeof v); (void)r; close(X.swfd[i]); X.swseq[i]=0; X.swfd[i]=0; }
   if(X.use_source)source_done();
   Xl.unlock();
   if(on&&X.kgsl>=0&&X.tl){ KtVal v={seq,X.tl,0}; KtSignal s={(u64)&v,1,sizeof v}; ioctl(X.kgsl,_IOW(9,0x5B,KtSignal),&s); }

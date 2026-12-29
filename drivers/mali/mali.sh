@@ -14,7 +14,7 @@ if [ ! -d "$W/mesa" ]; then rm -rf "$W/mesa.new"; git init -q "$W/mesa.new"; get
   sh "$W/kbase/scripts/prepare-rc5-tree.sh" --mesa "$W/mesa.new"
   # of the patch for Turnip and zink, what every driver needs here
   awk '/^diff /{ on=0; next } /^--- /{ on=$2 ~ /^a\/(meson\.build|src\/compiler\/spirv\/spirv_to_nir\.c|src\/util\/(compress|disk_cache_os|log)\.c|src\/vulkan\/runtime\/vk_device\.c)$/ } on' drivers/mesa/mesa.patch > "$W/common.patch"; [ "$(grep -c '^--- ' "$W/common.patch")" = 6 ] || { echo "mesa.patch no longer has the six parts that the Mali driver needs too"; exit 1; }; patch -s -p1 -d "$W/mesa.new" < "$W/common.patch"
-  [ ! -f "$H/mali.patch" ] || patch -s -p1 -d "$W/mesa.new" < "$H/mali.patch"; mv "$W/mesa.new" "$W/mesa"; fi
+  [ ! -f "$H/mali.patch" ] || patch -s -p1 -d "$W/mesa.new" < "$H/mali.patch"; python3 "$H/fixstride.py" "$W/mesa.new/src/panfrost/lib/kmod/kbase_kmod.c"; python3 "$H/fixsync.py" "$W/mesa.new/src/panfrost/lib/kmod/kbase_kmod.c"; python3 "$H/fixflush.py" "$W/mesa.new/src/panfrost/lib/kmod/kbase_kmod.c"; python3 "$H/fixalloc.py" "$W/mesa.new/src/panfrost/lib/kmod/kbase_kmod.c"; python3 "$H/fixion.py" "$W/mesa.new/src/panfrost/lib/kmod/kbase_kmod.c"; mv "$W/mesa.new" "$W/mesa"; fi
 quiet() { L=$W/$1.log; shift; "$@" > "$L" 2>&1 || { grep -E 'error|ERROR|FAILED|undefined' "$L" | head -40; tail -25 "$L"; exit 1; }; }
 NONE="-Dbuildtype=release -Dplatforms= -Dgallium-drivers= -Dvulkan-drivers=panfrost -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dglx=disabled -Dgbm=disabled -Dzstd=disabled"
 # the compilers for the driver's own shaders, for the computer

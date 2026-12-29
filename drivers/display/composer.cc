@@ -21,7 +21,8 @@ struct SyncInfo { char name[32]; int status; u32 flags,n,pad; u64 p; }; static s
 // some minutes of use the file numbers ran out.
 // So every fence gets a mark of its own when it is handed out: the signal number of its open file (F_SETSIG), which nothing uses.
 static int mark(u64 seq){ return 33+(int)(seq%30); }
-static bool is_fence(int fd,u64 seq,int*status){ SyncInfo i; memset(&i,0,sizeof i); if(ioctl(fd,_IOWR('>',4,SyncInfo),&i)||fcntl(fd,11)!=mark(seq))return false; *status=i.status; return true; }
+static bool is_fence(int fd,u64 seq,int*status){ SyncInfo i; memset(&i,0,sizeof i); if(ioctl(fd,_IOWR('>',4,SyncInfo),&i)){ pollfd p={fd,POLLIN,0}; *status=poll(&p,1,0)>0&&(p.revents&POLLIN)?1:0; return true; } // not a sync file: our JM timeline fence is an eventfd (link.h), readable once seq_done() signalled it
+ if(fcntl(fd,11)!=mark(seq))return false; *status=i.status; return true; }
 static void reap(){ while(gt!=gh){ Given&g=given[gt&255]; int st=0; if(gh-gt<250&&g.at+16>frames)return; if(is_fence(g.fd,g.seq,&st)){ if(!st&&gh-gt<250)return; close(g.fd); } gt++; } }
 static int hand(u64 seq){ reap();
   int fd=seq_fd(seq); if(fd<0)return fd;
